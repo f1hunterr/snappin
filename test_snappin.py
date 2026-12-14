@@ -2,6 +2,7 @@
 import subprocess, sys, time, os
 sys.argv = [sys.argv[0], "--no-admin"]
 import snappin as s
+from testwin import open_window
 
 mons = s.get_monitors()
 dev, work = mons[0]
@@ -23,7 +24,7 @@ def find():
 def open_np():
     f = os.path.join(os.environ["TEMP"], "snappin-test.txt")
     open(f, "a").close()
-    p = subprocess.Popen(["notepad.exe", f])
+    p = open_window("snappin-test")
     for _ in range(40):
         time.sleep(.25)
         w = find()

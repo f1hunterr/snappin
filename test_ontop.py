@@ -2,10 +2,11 @@
 import subprocess, sys, time, os
 sys.argv = [sys.argv[0], "--no-admin"]
 import snappin as s
+from testwin import open_window
 
 ms = s.get_monitors(); dev, _ = ms[0]
 f = os.path.join(os.environ["TEMP"], "snappin-top.txt"); open(f, "a").close()
-p = subprocess.Popen(["notepad.exe", f]); time.sleep(3)
+p = open_window("snappin-top"); time.sleep(3)
 h, exe, _t = [w for w in s.list_windows() if "snappin-top" in w[2]][0]
 rule = {"exe": exe, "title": "snappin-top", "top": True}
 cfg = {"enabled": True, "monitors": {dev: {"layout": "Halves", "zones": {"1": rule}}}}

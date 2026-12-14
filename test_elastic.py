@@ -3,6 +3,7 @@ must not overlap the neighbouring zone's app; the boundary should shift."""
 import subprocess, sys, time, os, textwrap
 sys.argv = [sys.argv[0], "--no-admin"]
 import snappin as s
+from testwin import open_window
 
 helper = os.path.join(os.environ["TEMP"], "minwin.py")
 open(helper, "w").write(textwrap.dedent("""
@@ -14,7 +15,7 @@ dev, work = s.get_monitors()[0]
 ms = s.get_monitors()
 f = os.path.join(os.environ["TEMP"], "snappin-neighbour.txt"); open(f, "a").close()
 p1 = subprocess.Popen([sys.executable, helper])
-p2 = subprocess.Popen(["notepad.exe", f])
+p2 = open_window("snappin-neighbour")
 time.sleep(3)
 ws = s.list_windows()
 w1 = [w for w in ws if "snappin-minwin" in w[2]][0]

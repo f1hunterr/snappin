@@ -9,6 +9,9 @@ import os
 import subprocess
 import sys
 import time
+import uuid
+import winreg
+import copy
 from ctypes import wintypes
 
 # ---------------------------------------------------------------- win32 ----
@@ -192,6 +195,46 @@ def zone_at(work, layout, cx, cy):
     return best
 
 
+VD_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer"
+
+
+def virtual_desktops():
+    """([(id, name)], current_id) of the Windows virtual desktops (Task View),
+    read from the registry. ([("", "Desktop 1")], "") if there is only one."""
+    def read(path, value):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as k:
+                return winreg.QueryValueEx(k, value)[0]
+        except OSError:
+            return None
+
+    base = VD_KEY + r"\VirtualDesktops"
+    raw = read(base, "VirtualDesktopIDs") or b""
+    cur = read(base, "CurrentVirtualDesktop")
+    if cur is None:                                   # Windows 10 location
+        sid = wintypes.DWORD()
+        kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(sid))
+        cur = read(VD_KEY + r"\SessionInfo\%d\VirtualDesktops" % sid.value,
+                   "CurrentVirtualDesktop")
+    desks = []
+    for i in range(len(raw) // 16):
+        gid = "{%s}" % str(uuid.UUID(bytes_le=raw[i * 16:i * 16 + 16])).upper()
+        name = read(base + r"\Desktops" + "\\" + gid, "Name")
+        desks.append((gid, name or f"Desktop {i + 1}"))
+    if not desks:
+        return [("", "Desktop 1")], ""
+    current = ("{%s}" % str(uuid.UUID(bytes_le=cur)).upper()
+               if cur else desks[0][0])
+    return desks, current
+
+
+def view(cfg, desk):
+    """cfg as seen on virtual desktop `desk`: its own monitor setup if it has
+    one, else the shared one. The "monitors" dict is the real one (editable)."""
+    own = cfg.get("desktops", {}).get(desk)
+    return {**cfg, "monitors": own["monitors"]} if own else cfg
+
+
 def all_rules(cfg):
     """Every pinned rule on every monitor."""
     return [r for m in cfg["monitors"].values()
@@ -219,7 +262,7 @@ def pin_all_open(cfg, monitors, skip_hwnd=0):
     return n
 
 
-def list_windows(skip_hwnd=0):
+def list_windows(skip_hwnd=0, other_desktops=False):
     """Real top-level app windows: [(hwnd, exe_path, title)]."""
     res = []
 
@@ -234,7 +277,8 @@ def list_windows(skip_hwnd=0):
         cloaked = ctypes.c_int(0)
         dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED,
                                      ctypes.byref(cloaked), 4)
-        if cloaked.value:
+        # cloaked 2 = hidden by the shell, e.g. on another virtual desktop
+        if cloaked.value and not (other_desktops and cloaked.value == 2):
             return True
         t = title_of(hwnd)
         if not t:
@@ -242,6 +286,8 @@ def list_windows(skip_hwnd=0):
         exe = exe_of(hwnd)
         if exe.lower().endswith("applicationframehost.exe"):
             exe = real_uwp_exe(hwnd) or exe
+            if cloaked.value and exe.lower().endswith("applicationframehost.exe"):
+                return True                   # suspended Store app "ghost"
         if exe:
             res.append((hwnd, exe, t))
         return True
@@ -327,8 +373,11 @@ def load_config(path=CONFIG_PATH):
     cfg.setdefault("monitors", {})
     cfg.setdefault("launch_on_start", True)
     cfg.setdefault("tabstrip", False)
+    # own setups for particular virtual desktops: {desktop id: {"monitors"}}
+    cfg.setdefault("desktops", {})
     # a zone holds a LIST of apps (a stack); old configs had a single rule
-    for m in cfg["monitors"].values():
+    setups = [cfg] + list(cfg["desktops"].values())
+    for m in [m for s in setups for m in s["monitors"].values()]:
         m["zones"] = {k: (v if isinstance(v, list) else [v])
                       for k, v in m.get("zones", {}).items() if v}
     return cfg
@@ -562,7 +611,7 @@ def arrange_stacks(cfg, monitors):
             # (SetWindowPos/HWND_TOP is ignored for background processes;
             # SetForegroundWindow is what actually reorders other apps)
             for hwnd, _o in reversed(zone_stack(cfg, monitors, mi, int(idx))):
-                user32.SetForegroundWindow(hwnd)
+                bring_front(hwnd)
 
 
 def zone_under_cursor(cfg, monitors):
@@ -677,7 +726,7 @@ def run_ui():
     root.title("SnapPin - apps stay where you put them")
     root.geometry("1100x800")
 
-    state = {"zone": 0, "wins": [], "paused_hotkey_down": False}
+    state = {"desks": [], "cur_desk": "", "zone": 0, "wins": [], "paused_hotkey_down": False}
     mon_names = [f"Monitor {i + 1} ({n.lstrip(chr(92) + '.')})"
                  for i, (n, _) in enumerate(monitors)]
     mon_var = tk.StringVar(value=mon_names[0])
@@ -699,6 +748,19 @@ def run_ui():
     lay_cb = ttk.Combobox(top, textvariable=layout_var,
                           values=list(LAYOUTS), state="readonly", width=34)
     lay_cb.pack(side="left", padx=6)
+
+    desk_row = ttk.Frame(root, padding=(8, 0, 8, 4))
+    desk_row.pack(fill="x")
+    ttk.Label(desk_row, text="Desktop:").pack(side="left")
+    desk_cb = ttk.Combobox(desk_row, state="readonly", width=28)
+    desk_cb.pack(side="left", padx=6)
+    own_var = tk.BooleanVar(value=False)
+    ttk.Checkbutton(desk_row, text="This desktop has its own setup",
+                    variable=own_var,
+                    command=lambda: on_own_toggle()).pack(side="left")
+    desk_info = tk.StringVar()
+    ttk.Label(desk_row, textvariable=desk_info, foreground="#666").pack(
+        side="left", padx=10)
 
     info_var = tk.StringVar()
     ttk.Label(root, textvariable=info_var, foreground="#2a5a9a").pack(
@@ -804,16 +866,75 @@ def run_ui():
     ttk.Label(root, textvariable=status_var, foreground="#555").pack(
         fill="x", padx=10)
 
+    def cur_desk():
+        return virtual_desktops()[1]
+
+    def live():
+        """The setup in force on the desktop you are on right now."""
+        return view(cfg, cur_desk())
+
+    def sel_desk():
+        """Desktop picked in the window."""
+        i = desk_cb.current()
+        return state["desks"][i][0] if 0 <= i < len(state["desks"]) else ""
+
+    def mons():
+        """The monitor setups being edited (desktop's own, else shared)."""
+        return view(cfg, sel_desk())["monitors"]
+
+    def refresh_desks(follow=True):
+        desks, cur = virtual_desktops()
+        keep = sel_desk() if state["desks"] else cur
+        state["desks"], state["cur_desk"] = desks, cur
+        desk_cb["values"] = [n + ("   (you are here)" if g == cur else "")
+                             for g, n in desks]
+        want = cur if follow else keep
+        desk_cb.current(next((i for i, (g, _) in enumerate(desks)
+                              if g == want), 0))
+        show_desk()
+
+    def show_desk():
+        own = sel_desk() in cfg["desktops"]
+        own_var.set(own)
+        desk_info.set("Editing this desktop's own setup." if own else
+                      "Editing the shared setup (used by every desktop "
+                      "without its own).")
+
+    def on_desk_pick(_=None):
+        show_desk()
+        state.update(zone=0, rule=0)
+        redraw()
+
+    def on_own_toggle():
+        d = sel_desk()
+        name = state["desks"][desk_cb.current()][1]
+        if own_var.get():
+            cfg["desktops"][d] = {"monitors": copy.deepcopy(cfg["monitors"])}
+            msg = (f"{name} now has its own setup (starting as a copy of the "
+                   "shared one). Change it freely.")
+        elif messagebox.askyesno(
+                "SnapPin", f"Delete {name}'s own setup and use the shared "
+                           "one?"):
+            cfg["desktops"].pop(d, None)
+            msg = f"{name} uses the shared setup again."
+        else:
+            own_var.set(True)
+            return
+        persist()
+        show_desk()
+        redraw()
+        status_var.set(msg)
+
     def cur_dev():
         return monitors[mon_names.index(mon_var.get())][0]
 
     def cur_mon():
         dev = cur_dev()
-        m = cfg["monitors"].setdefault(dev, {"layout": "Halves", "zones": {}})
+        m = mons().setdefault(dev, {"layout": "Halves", "zones": {}})
         return m
 
     def refresh_wins():
-        state["wins"] = list_windows(root.winfo_id())
+        state["wins"] = list_windows(root.winfo_id(), other_desktops=True)
         win_cb["values"] = [
             f"{os.path.basename(e)}  -  {t[:60]}" for _, e, t in state["wins"]]
 
@@ -821,7 +942,7 @@ def run_ui():
         tree.delete(*tree.get_children())
         running = running_exe_names()
         for mi, (dev, _) in enumerate(monitors):
-            m = cfg["monitors"].get(dev)
+            m = mons().get(dev)
             if not m:
                 continue
             for z, rules in sorted(m["zones"].items(),
@@ -850,11 +971,11 @@ def run_ui():
         # remove highest index first so earlier indexes stay valid
         for iid in sorted(sel, key=lambda i: -parse_iid(i)[2]):
             mi, z, k = parse_iid(iid)
-            rules = cfg["monitors"][monitors[mi][0]]["zones"].get(z, [])
+            rules = mons()[monitors[mi][0]]["zones"].get(z, [])
             if k < len(rules):
                 rules.pop(k)
             if not rules:
-                cfg["monitors"][monitors[mi][0]]["zones"].pop(z, None)
+                mons()[monitors[mi][0]]["zones"].pop(z, None)
         persist()
         redraw()
         status_var.set(f"Unpinned {len(sel)} app(s).")
@@ -865,7 +986,7 @@ def run_ui():
             status_var.set("Select one app in the list to move it.")
             return
         mi, z, k = parse_iid(sel[0])
-        rules = cfg["monitors"][monitors[mi][0]]["zones"].get(z, [])
+        rules = mons()[monitors[mi][0]]["zones"].get(z, [])
         j = k + step
         if not (0 <= j < len(rules)):
             return
@@ -884,7 +1005,7 @@ def run_ui():
             mon_var.set(mon_names[mi])
             state["zone"] = int(z)
             state["rule"] = k
-            rules = cfg["monitors"][monitors[mi][0]]["zones"].get(z, [])
+            rules = mons()[monitors[mi][0]]["zones"].get(z, [])
             r = rules[k] if k < len(rules) else None
             top_var.set(bool(r and r.get("top")))
             title_var.set(r.get("title", "") if r else "")
@@ -982,7 +1103,7 @@ def run_ui():
         title_var.set("")
         names = ", ".join(os.path.basename(r["exe"]) for r in rules)
         gone = {os.path.normcase(r["exe"]) for r in rules}
-        others = sum(1 for v in all_rules(cfg)
+        others = sum(1 for v in all_rules(view(cfg, sel_desk()))
                      if os.path.normcase(v["exe"]) in gone)
         status_var.set(f"Cleared zone {state['zone'] + 1} ({names})."
                        + (f" {others} of these apps are still pinned in other"
@@ -990,14 +1111,15 @@ def run_ui():
                           if others else ""))
 
     def clear_all():
-        n = len(all_rules(cfg))
+        n = len(all_rules(view(cfg, sel_desk())))
         if not n:
             status_var.set("Nothing is pinned.")
             return
         if not messagebox.askyesno(
-                "Clear all", f"Remove all {n} pinned app(s) on every monitor?"):
+                "Clear all", f"Remove all {n} pinned app(s) on every monitor in "
+                             "this setup?"):
             return
-        for m in cfg["monitors"].values():
+        for m in mons().values():
             m["zones"] = {}
         title_var.set("")
         persist()
@@ -1022,8 +1144,8 @@ def run_ui():
         status_var.set("Pinning ON" if enabled_var.get() else "Pinning PAUSED")
 
     def apply_now():
-        n = enforce(cfg, monitors, root.winfo_id())
-        arrange_stacks(cfg, monitors)
+        n = enforce(live(), monitors, root.winfo_id())
+        arrange_stacks(live(), monitors)
         status_var.set(f"Moved {n} window(s).")
 
     # ---- optional tab strip above every stacked zone ----
@@ -1036,8 +1158,8 @@ def run_ui():
 
     def click_tab(mi, idx, order):
         dev = monitors[mi][0]
-        rules = cfg["monitors"].get(dev, {}).get("zones", {}).get(str(idx), [])
-        for h, o in zone_stack(cfg, monitors, mi, idx):
+        rules = live()["monitors"].get(dev, {}).get("zones", {}).get(str(idx), [])
+        for h, o in zone_stack(live(), monitors, mi, idx):
             if o == order:
                 bring_front(h)
                 return
@@ -1050,7 +1172,7 @@ def run_ui():
         want = {}
         if cfg.get("tabstrip") and cfg.get("enabled"):
             for mi, (dev, _) in enumerate(monitors):
-                for idx, rules in cfg["monitors"].get(dev, {}).get(
+                for idx, rules in live()["monitors"].get(dev, {}).get(
                         "zones", {}).items():
                     if len(rules) >= 2 and (mi, int(idx)) in _zone_full:
                         want[(mi, int(idx))] = rules
@@ -1059,7 +1181,7 @@ def run_ui():
         for (mi, idx), rules in want.items():
             x, y, w, _h = _zone_full[(mi, idx)]
             names = tab_names(rules)
-            front = front_of(zone_stack(cfg, monitors, mi, idx))
+            front = front_of(zone_stack(live(), monitors, mi, idx))
             fo = front[1] if front else -1
             st = strips.get((mi, idx))
             if st and st["names"] == names:
@@ -1116,7 +1238,11 @@ def run_ui():
         status_var.set(f"Found {len(monitors)} display(s).")
 
     def pin_all():
-        n = pin_all_open(cfg, monitors, root.winfo_id())
+        if sel_desk() in cfg["desktops"] and sel_desk() != cur_desk():
+            status_var.set("Pin all works on the desktop you're on. Switch to "
+                           "that desktop (SnapPin follows you).")
+            return
+        n = pin_all_open(view(cfg, sel_desk()), monitors, root.winfo_id())
         persist()
         redraw()
         status_var.set(f"Pinned {n} open app(s) to the zone they're in. "
@@ -1124,7 +1250,7 @@ def run_ui():
                        "you want them before clicking.")
 
     def launch():
-        s = launch_missing(cfg)
+        s = launch_missing(live())
         status_var.set(f"Launched {len(s)} app(s). They snap in automatically.")
 
     def autostart():
@@ -1150,7 +1276,7 @@ def run_ui():
                     for k in (VK_CONTROL, VK_MENU, vk))
             if d and not state.get(("hk", vk)) and cfg.get("enabled"):
                 try:
-                    h = cycle_zone(cfg, monitors, step)
+                    h = cycle_zone(live(), monitors, step)
                     status_var.set("Switched app in the zone under the mouse."
                                    if h else "No stacked zone under the mouse "
                                    "(needs 2+ running apps in that zone).")
@@ -1158,7 +1284,14 @@ def run_ui():
                     status_var.set(f"error: {e}")
             state[("hk", vk)] = d
         try:
-            enforce(cfg, monitors, root.winfo_id())
+            if cur_desk() != state["cur_desk"]:     # switched desktop
+                for key in list(strips):
+                    strips.pop(key)["win"].destroy()
+                _zone_full.clear()
+                refresh_desks(follow=True)
+                state.update(zone=0, rule=0)
+                redraw()
+            enforce(live(), monitors, root.winfo_id())
             sync_strips()
             bad = stuck_report()
             if bad:
@@ -1188,15 +1321,17 @@ def run_ui():
     # open any pinned apps that aren't running yet.
     def on_start():
         if cfg["enabled"] and cfg.get("launch_on_start", True):
-            launch_missing(cfg)
-        enforce(cfg, monitors, root.winfo_id())
-        root.after(1500, lambda: arrange_stacks(cfg, monitors))
+            launch_missing(live())
+        enforce(live(), monitors, root.winfo_id())
+        root.after(1500, lambda: arrange_stacks(live(), monitors))
     root.after(200, on_start)
 
     canvas.bind("<Button-1>", on_click)
     lay_cb.bind("<<ComboboxSelected>>", on_layout)
     mon_cb.bind("<<ComboboxSelected>>", lambda e: (state.update(zone=0),
                                                     redraw()))
+    desk_cb.bind("<<ComboboxSelected>>", on_desk_pick)
+    refresh_desks()
     refresh_wins()
     redraw()
     status_var.set("Pinning ON" if cfg["enabled"] else "Pinning PAUSED")
