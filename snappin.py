@@ -6,6 +6,7 @@ move admin apps too).
 import ctypes
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -70,8 +71,38 @@ class MONITORINFOEX(ctypes.Structure):
                 ("szDevice", wintypes.WCHAR * 32)]
 
 
+_gdi_names = {}          # monitor id -> Windows' current name (\\.\DISPLAYn)
+
+
+class DISPLAY_DEVICE(ctypes.Structure):
+    _fields_ = [("cb", wintypes.DWORD), ("DeviceName", wintypes.WCHAR * 32),
+                ("DeviceString", wintypes.WCHAR * 128),
+                ("StateFlags", wintypes.DWORD),
+                ("DeviceID", wintypes.WCHAR * 128),
+                ("DeviceKey", wintypes.WCHAR * 128)]
+
+
+def monitor_id(gdi_name):
+    """An id for the physical screen (model + the port it is plugged into).
+    Windows' own DISPLAYn numbers change after reboots and driver updates, so
+    they can't be used to save settings. Falls back to the DISPLAYn name."""
+    dd = DISPLAY_DEVICE()
+    dd.cb = ctypes.sizeof(dd)
+    # flag 1 = EDD_GET_DEVICE_INTERFACE_NAME
+    if user32.EnumDisplayDevicesW(gdi_name, 0, ctypes.byref(dd), 1) and dd.DeviceID:
+        return dd.DeviceID
+    return gdi_name
+
+
+def screen_label(key):
+    """Short readable name: Windows' current number plus the screen model."""
+    gdi = _gdi_names.get(key, key).lstrip(chr(92) + ".")
+    parts = key.split("#")
+    return f"{gdi}, {parts[1]}" if len(parts) > 2 else gdi
+
+
 def get_monitors():
-    """[(device_name, (x, y, w, h) of work area)] - primary first."""
+    """[(monitor_id, (x, y, w, h) of work area)] - primary first."""
     out = []
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
@@ -81,7 +112,9 @@ def get_monitors():
         mi.cbSize = ctypes.sizeof(mi)
         user32.GetMonitorInfoW(hmon, ctypes.byref(mi))
         w = mi.rcWork
-        out.append((mi.dwFlags & 1, mi.szDevice,
+        key = monitor_id(mi.szDevice)
+        _gdi_names[key] = mi.szDevice
+        out.append((mi.dwFlags & 1, key,
                     (w.left, w.top, w.right - w.left, w.bottom - w.top)))
         return True
 
@@ -254,7 +287,7 @@ def pin_all_open(cfg, monitors, skip_hwnd=0):
         m = cfg["monitors"].setdefault(dev, {"layout": "Halves", "zones": {}})
         l, t, r, b = frame_rect(hwnd)
         z = zone_at(work, m["layout"], (l + r) // 2, (t + b) // 2)
-        if any(os.path.normcase(v["exe"]) == os.path.normcase(exe)
+        if any(app_key(v["exe"]) == app_key(exe)
                for v in all_rules(cfg)):
             continue                      # app already pinned somewhere
         m["zones"].setdefault(str(z), []).append({"exe": exe, "title": ""})
@@ -363,6 +396,19 @@ CONFIG_DIR = os.path.join(os.environ.get("APPDATA", "."), "SnapPin")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 
 
+def migrate_monitor_keys(cfg, screens):
+    """Settings used to be saved under DISPLAYn. Re-file them under the
+    screen's id for every connected screen. screens: [(gdi_name, id)].
+    Entries for names not connected now are left untouched."""
+    for setup in [cfg] + list(cfg.get("desktops", {}).values()):
+        saved = setup["monitors"]
+        for gdi, key in screens:
+            if key == gdi or gdi not in saved:
+                continue
+            if key not in saved or not saved[key].get("zones"):
+                saved[key] = saved.pop(gdi)
+
+
 def load_config(path=CONFIG_PATH):
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -380,6 +426,7 @@ def load_config(path=CONFIG_PATH):
     for m in [m for s in setups for m in s["monitors"].values()]:
         m["zones"] = {k: (v if isinstance(v, list) else [v])
                       for k, v in m.get("zones", {}).items() if v}
+    migrate_monitor_keys(cfg, [(_gdi_names[k], k) for k, _ in get_monitors()])
     return cfg
 
 
@@ -391,8 +438,19 @@ def save_config(cfg, path=CONFIG_PATH):
     os.replace(tmp, path)
 
 
+def app_key(path):
+    """The app's path without its version number, so a pin still matches after
+    the app updates (Store apps and many installers put the version in a
+    folder name)."""
+    p = os.path.normcase(path)
+    # ...\WindowsApps\Name_1.2.3_x64__publisher\...  ->  Name_publisher
+    p = re.sub(r"(\\windowsapps\\[^\\_]+)_[^\\]*_([^\\_]+)(?=\\)", r"\1_\2", p)
+    # ...\app-1.2.3\...  ->  ...\app\...
+    return re.sub(r"\\app-\d+(\.\d+)+(?=\\)", r"\\app", p)
+
+
 def matches(rule, exe, title):
-    if os.path.normcase(rule.get("exe", "")) != os.path.normcase(exe):
+    if app_key(rule.get("exe", "")) != app_key(exe):
         return False
     tf = rule.get("title", "").strip().lower()
     return not tf or tf in title.lower()
@@ -727,7 +785,7 @@ def run_ui():
     root.geometry("1100x800")
 
     state = {"desks": [], "cur_desk": "", "zone": 0, "wins": [], "paused_hotkey_down": False}
-    mon_names = [f"Monitor {i + 1} ({n.lstrip(chr(92) + '.')})"
+    mon_names = [f"Monitor {i + 1} ({screen_label(n)})"
                  for i, (n, _) in enumerate(monitors)]
     mon_var = tk.StringVar(value=mon_names[0])
     layout_var = tk.StringVar()
@@ -1075,7 +1133,7 @@ def run_ui():
             title_var.set(tf)
         rules = cur_mon()["zones"].setdefault(str(state["zone"]), [])
         dup = next((r for r in rules
-                    if os.path.normcase(r["exe"]) == os.path.normcase(exe)
+                    if app_key(r["exe"]) == app_key(exe)
                     and r.get("title", "") == tf), None)
         if dup:                       # same app again: just update its options
             dup["top"] = top_var.get()
@@ -1102,9 +1160,9 @@ def run_ui():
             return
         title_var.set("")
         names = ", ".join(os.path.basename(r["exe"]) for r in rules)
-        gone = {os.path.normcase(r["exe"]) for r in rules}
+        gone = {app_key(r["exe"]) for r in rules}
         others = sum(1 for v in all_rules(view(cfg, sel_desk()))
-                     if os.path.normcase(v["exe"]) in gone)
+                     if app_key(v["exe"]) in gone)
         status_var.set(f"Cleared zone {state['zone'] + 1} ({names})."
                        + (f" {others} of these apps are still pinned in other"
                           " zones - use 'Clear all' to remove everything."
@@ -1210,15 +1268,21 @@ def run_ui():
             strips[(mi, idx)] = {"win": t, "names": names, "btns": btns,
                                  "front": fo}
 
-    def find_displays():
-        """Rescan monitors, then flash a big number on each one."""
+    def reload_monitors():
+        """Re-read the screens (plugged, unplugged or rearranged)."""
+        keep = (monitors[mon_names.index(mon_var.get())][0]
+                if mon_var.get() in mon_names else None)
         monitors[:] = get_monitors()
-        mon_names[:] = [f"Monitor {i + 1} ({n.lstrip(chr(92) + '.')})"
+        mon_names[:] = [f"Monitor {i + 1} ({screen_label(n)})"
                         for i, (n, _) in enumerate(monitors)]
         mon_cb["values"] = mon_names
-        if mon_var.get() not in mon_names:
-            mon_var.set(mon_names[0])
+        mon_var.set(mon_names[next(
+            (i for i, (n, _) in enumerate(monitors) if n == keep), 0)])
         redraw()
+
+    def find_displays():
+        """Rescan monitors, then flash a big number on each one."""
+        reload_monitors()
         details = monitor_details()
         for i, (n, (x, y, w, h)) in enumerate(monitors):
             fw, fh = details[i]["full"][2:]
@@ -1291,6 +1355,8 @@ def run_ui():
                 refresh_desks(follow=True)
                 state.update(zone=0, rule=0)
                 redraw()
+            if get_monitors() != monitors:      # screens changed
+                reload_monitors()
             enforce(live(), monitors, root.winfo_id())
             sync_strips()
             bad = stuck_report()
